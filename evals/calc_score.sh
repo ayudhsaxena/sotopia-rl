@@ -1,0 +1,7 @@
+python avg_goal_reward.py \
+        --env_ids "01H7VFHNV13MHN97GAH73E3KM8", "01H7VFHN5WVC5HKKVBHZBA553R", "01H7VFHN9W0WAFZCBT09PKJJNK", "01H7VFHPDZVVCDZR3AARA547CY", "01H7VFHPQQQY6H4DNC6NBQ8XTG", "01H7VFHN7WJK7VWVRZZTQ6DX9T", "01H7VFHPS5WJW2694R1MNC8JFY", "01H7VFHNN7XTR99319DS8KZCQM", "01H7VFHQ11NAMZS4A2RDGDB01V", "01H7VFHPSWGDGEYRP63H2DJKV0", "01H7VFHNF4G18PC9JHGRC8A1R6", "01H7VFHNNYH3W0VRWVY178K2TK", "01H7VFHP8AN5643B0NR0NP00VE", "01H7VFHN7A1ZX5KSMT2YN9RXC4" \
+        --tag "qwen_base_model_vs_gpt-4o-mini_sotopia_hard_20_turns_mental_window_2_turns" \
+        --env_model "custom/env_model@http://localhost:8020/v1" \
+        --agent1_model "custom/qwen_base_model@http://localhost:8000/v1" \
+        --agent2_model "gpt-4o-mini" \
+        

@@ -4,7 +4,7 @@ import os
 import subprocess
 from datetime import datetime
 from logging import FileHandler
-from typing import Any, Generator, List, cast
+from typing import Any, Generator, List, cast, Literal
 
 import gin
 from absl import flags
@@ -18,17 +18,37 @@ from sotopia.database import (
 )
 from sotopia.envs.evaluators import (
     EvaluationForTwoAgents,
-    ReachGoalLLMEvaluator,
     RuleBasedTerminatedEvaluator,
-    SotopiaDimensions,
+    EpisodeLLMEvaluator,
 )
 from sotopia.envs.parallel import ParallelSotopiaEnv
-from sotopia.generation_utils.generate import LLM_Name
 from sotopia.messages import AgentAction, Observation
 from sotopia.samplers import BaseSampler, ConstraintBasedSampler, EnvAgentCombo
 from sotopia.server import run_async_server
+from sotopia.database import SotopiaDimensions 
 from sotopia_conf.gin_utils import parse_gin_flags, run
+from sotopia.generation_utils.enums import MentalStateGeneration
 from tqdm import tqdm
+
+LLM_Name = Literal[
+    "together_ai/meta-llama/Llama-2-7b-chat-hf",
+    "together_ai/meta-llama/Llama-2-70b-chat-hf",
+    "together_ai/mistralai/Mixtral-8x22B-Instruct-v0.1",
+    "together_ai/meta-llama/Llama-3-8b-chat-hf",
+    "together_ai/meta-llama/Llama-3-70b-chat-hf",
+    "together_ai/meta-llama/Meta-Llama-3.1-405B-Instruct-Turbo",
+    "gpt-4o-mini",
+    "gpt-3.5-turbo-16k-0613",
+    "gpt-3.5-turbo-finetuned",
+    "gpt-3.5-turbo-ft-MF",
+    "gpt-4",
+    "gpt-4-turbo-2024-04-09",
+    "gpt-4o-2024-08-06",
+    "gpt-4o-mini-2024-07-18",
+    "human",
+    "redis",
+    "groq/llama3-70b-8192",
+]
 
 _DEFAULT_GIN_SEARCH_PATHS = [
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -70,6 +90,7 @@ def check_existing_episodes(
     tag: str | None = None,
 ) -> bool:
     if tag:
+        print(f"Checking for episodes with tag {tag}")
         existing_episode = EpisodeLog.find(
             (EpisodeLog.environment == env_id) & (EpisodeLog.tag == tag)
         ).all()
@@ -102,6 +123,8 @@ def _iterate_env_agent_combo_not_in_db(
     model_names: dict[str, LLM_Name],
     env_ids: list[str] = [],
     tag: str | None = None,
+    agent_mental_state_generation: dict[str, MentalStateGeneration] | None = None,
+    agent_mental_state_window: dict[str, int | None] | None = None,
 ) -> Generator[EnvAgentCombo[Observation, AgentAction], None, None]:
     """We iterate over each environment and return the **first** env-agent combo that is not in the database."""
     if not env_ids:
@@ -113,17 +136,18 @@ def _iterate_env_agent_combo_not_in_db(
         env_agent_combo_storage_list = list(
             EnvAgentComboStorage.find(EnvAgentComboStorage.env_id == env_id).all()
         )
-        if not env_agent_combo_storage_list:
-            _sample_env_agent_combo_and_push_to_db(env_id)
-            env_agent_combo_storage_list = list(
-                EnvAgentComboStorage.find(EnvAgentComboStorage.env_id == env_id).all()
-            )
-            assert env_agent_combo_storage_list
+        assert env_agent_combo_storage_list, "env_agent_combo_storage_list should not be empty"
+        # if not env_agent_combo_storage_list:
+        #     _sample_env_agent_combo_and_push_to_db(env_id)
+        #     env_agent_combo_storage_list = list(
+        #         EnvAgentComboStorage.find(EnvAgentComboStorage.env_id == env_id).all()
+        #     )
+        #     assert env_agent_combo_storage_list
 
         # TODO (haofeiyu): we always choose the first env-agent combo to run
-        env_agent_combo_storage_list = sorted(
-            env_agent_combo_storage_list, key=lambda x: x.pk
-        )[:1]
+        # env_agent_combo_storage_list = sorted(
+        #     env_agent_combo_storage_list, key=lambda x: x.pk
+        # )[:2]
 
         for env_agent_combo_storage in env_agent_combo_storage_list:
             env_agent_combo_storage = cast(
@@ -150,21 +174,41 @@ def _iterate_env_agent_combo_not_in_db(
                 RuleBasedTerminatedEvaluator(max_turn_number=20, max_stale_turn=2),
             ],
             terminal_evaluators=[
-                ReachGoalLLMEvaluator(
-                    model_names["env"],
-                    EvaluationForTwoAgents[SotopiaDimensions],
-                ),
+                EpisodeLLMEvaluator(
+                    model_name=model_names["env"],
+                    response_format_class=EvaluationForTwoAgents[SotopiaDimensions]
+                )
             ],
         )
         agent_profiles = [AgentProfile.get(id) for id in env_agent_combo_storage.agent_ids]
 
-        agents = [
-            LLMAgent(agent_profile=agent_profile, model_name=agent_model)
-            for agent_profile, agent_model in zip(
+        agents: list[LLMAgent] = []
+        for idx, (agent_profile, agent_model) in enumerate(
+            zip(
                 agent_profiles,
                 [model_names["agent1"], model_names["agent2"]],
             )
-        ]
+        ):
+            # Choose mental state for this agent based on index (agent1 -> idx 0, agent2 -> idx 1)
+            ms_key = "agent1" if idx == 0 else "agent2"
+            if agent_mental_state_generation is None:
+                ms_value = MentalStateGeneration.NO_MENTAL_STATE
+            else:
+                ms_value = agent_mental_state_generation.get(ms_key, MentalStateGeneration.NO_MENTAL_STATE)
+            # mental_state_window for this agent (optional)
+            if agent_mental_state_window is None:
+                ms_window_value: int | None = None
+            else:
+                ms_window_value = agent_mental_state_window.get(ms_key)
+
+            agents.append(
+                LLMAgent(
+                    agent_profile=agent_profile,
+                    model_name=agent_model,
+                    mental_state_generation=ms_value,
+                    mental_state_window=ms_window_value,
+                )
+            )
         yield env, agents
 
 
@@ -179,7 +223,37 @@ def run_async_server_in_batch(
     },
     tag: str | None = None,
     verbose: bool = False,
+    agent_mental_state_generation: dict[str, MentalStateGeneration] = {
+        "agent1": MentalStateGeneration.NO_MENTAL_STATE,
+        "agent2": MentalStateGeneration.NO_MENTAL_STATE,
+    },
+    agent_mental_state_window: dict[str, int | None] = {
+        "agent1": None,
+        "agent2": None,
+    },
 ) -> None:
+    # Coerce possible string values to MentalStateGeneration enums for robustness with gin bindings
+    agent_ms: dict[str, MentalStateGeneration] = {}
+    for k, v in agent_mental_state_generation.items():
+        if isinstance(v, str):
+            try:
+                agent_ms[k] = MentalStateGeneration[v]
+            except KeyError:
+                agent_ms[k] = MentalStateGeneration.NO_MENTAL_STATE
+        else:
+            agent_ms[k] = v
+    print(f"Agent mental state generation: {agent_ms}")
+    # Normalize window mapping to ensure keys exist and values are int | None
+    agent_window: dict[str, int | None] = {}
+    for k in ["agent1", "agent2"]:
+        v = agent_mental_state_window.get(k) if agent_mental_state_window else None
+        if v is None:
+            agent_window[k] = None
+        else:
+            try:
+                agent_window[k] = int(v)
+            except (TypeError, ValueError):
+                agent_window[k] = None
     if not verbose:
         logger = logging.getLogger()
         logger.setLevel(logging.CRITICAL)
@@ -187,10 +261,20 @@ def run_async_server_in_batch(
         logger.removeHandler(rich_handler)
 
     # we cannot get the exact length of the generator, we just give an estimate of the length
-    env_agent_combo_iter = _iterate_env_agent_combo_not_in_db(model_names=model_names, tag=tag)
+    env_agent_combo_iter = _iterate_env_agent_combo_not_in_db(
+        model_names=model_names,
+        tag=tag,
+        agent_mental_state_generation=agent_ms,
+        agent_mental_state_window=agent_window,
+    )
     env_agent_combo_iter_length = sum(1 for _ in env_agent_combo_iter)
 
-    env_agent_combo_iter = _iterate_env_agent_combo_not_in_db(model_names=model_names, tag=tag)
+    env_agent_combo_iter = _iterate_env_agent_combo_not_in_db(
+        model_names=model_names,
+        tag=tag,
+        agent_mental_state_generation=agent_ms,
+        agent_mental_state_window=agent_window,
+    )
     env_agent_combo_batch: list[EnvAgentCombo[Observation, AgentAction]] = []
 
     while True:

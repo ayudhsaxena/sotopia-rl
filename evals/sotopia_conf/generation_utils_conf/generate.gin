@@ -10,7 +10,7 @@ LITE=False
 generate.agenerate_action:
     temperature = 1.0
 
-evaluators.ReachGoalLLMEvaluator.__acall__:
+evaluators.EpisodeLLMEvaluator.__acall__:
     temperature = 0.0
 
 generate.agenerate_env_profile:
@@ -19,5 +19,3 @@ generate.agenerate_env_profile:
 parallel.ParallelSotopiaEnv.reset:
     lite = %LITE
 
-generate.obtain_chain:
-    max_retries = %MAX_RETRIES
